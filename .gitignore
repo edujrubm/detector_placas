@@ -3,3 +3,4 @@ runs/*
 src/*
 venv/*
 yolo_easyocr_resultados/*
+yolo_ocr_resultados/*
