@@ -7,3 +7,4 @@ yolo_easyocr_resultados/*
 yolo_ocr_resultados/*
 *.sqlite3
 reporte_accesos*.pdf
+reporte_parqueo*.pdf

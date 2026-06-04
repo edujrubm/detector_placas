@@ -5,7 +5,7 @@ from ultralytics import YOLO
 from collections import Counter
 from datetime import datetime
 
-from access_control import registrar_evento
+from access_control import registrar_lectura
 
 MODELO = "runs/detect/placas_yolo11n/weights/best.pt"
 CAMARA = 0  # cámara integrada normalmente es 0
@@ -185,18 +185,15 @@ while True:
         )
 
         if debe_registrar:
-            evento = registrar_evento(
+            evento = registrar_lectura(
                 placa=estable,
-                tipo_evento="ENTRADA",
                 vehiculo_detectado=vehiculo_actual,
                 origen="camara_yolo_easyocr",
                 detalle="Lectura estable con YOLO + EasyOCR",
             )
             ultimo_registro_placa = estable
             ultimo_registro_tiempo = ahora
-            ultimo_estado = (
-                "AUTORIZADO" if evento["autorizado"] else "RECHAZADO"
-            )
+            ultimo_estado = f"{evento['tipo_evento']} {evento['accion']}"
 
     cv2.putText(
         frame,
@@ -214,7 +211,7 @@ while True:
         (20, 80),
         cv2.FONT_HERSHEY_SIMPLEX,
         1,
-        (0, 255, 0) if ultimo_estado == "AUTORIZADO" else (0, 0, 255),
+        (0, 255, 0) if "ABRIR" in ultimo_estado else (0, 0, 255),
         2
     )
 

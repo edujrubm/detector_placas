@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from textwrap import wrap
 
 
 DB_PATH = Path("talanquera_accesos.sqlite3")
+DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 PLACAS_DEMO = [
     ("P123ABC", "Carlos Hernandez"),
@@ -19,6 +20,21 @@ PLACAS_DEMO = [
 
 def normalizar_placa(placa: str) -> str:
     return "".join(c for c in placa.upper() if c.isalnum())
+
+
+def formatear_duracion(segundos: int | None) -> str:
+    if segundos is None:
+        return "--"
+
+    segundos = max(0, int(segundos))
+    horas, resto = divmod(segundos, 3600)
+    minutos, segundos = divmod(resto, 60)
+
+    if horas:
+        return f"{horas}h {minutos:02d}m {segundos:02d}s"
+    if minutos:
+        return f"{minutos}m {segundos:02d}s"
+    return f"{segundos}s"
 
 
 def _conectar(db_path: Path = DB_PATH) -> sqlite3.Connection:
@@ -42,27 +58,37 @@ def init_db(db_path: Path = DB_PATH) -> None:
         )
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS eventos_acceso (
+            CREATE TABLE IF NOT EXISTS movimientos_estacionamiento (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 placa TEXT NOT NULL,
-                tipo_evento TEXT NOT NULL,
                 autorizado INTEGER NOT NULL,
-                vehiculo_detectado INTEGER NOT NULL,
-                accion TEXT NOT NULL,
-                origen TEXT NOT NULL,
-                confianza REAL,
-                detalle TEXT,
-                imagen_path TEXT,
-                fecha_hora TEXT NOT NULL
+                vehiculo_detectado_entrada INTEGER NOT NULL,
+                vehiculo_detectado_salida INTEGER,
+                hora_entrada TEXT NOT NULL,
+                hora_salida TEXT,
+                duracion_segundos INTEGER,
+                estado TEXT NOT NULL,
+                accion_entrada TEXT NOT NULL,
+                accion_salida TEXT,
+                origen_entrada TEXT NOT NULL,
+                origen_salida TEXT,
+                confianza_entrada REAL,
+                confianza_salida REAL,
+                detalle_entrada TEXT,
+                detalle_salida TEXT,
+                imagen_entrada_path TEXT,
+                imagen_salida_path TEXT
             )
             """
         )
         conn.commit()
+
     sembrar_placas_demo(db_path)
+    sembrar_movimientos_demo(db_path)
 
 
 def sembrar_placas_demo(db_path: Path = DB_PATH) -> None:
-    ahora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ahora = datetime.now().strftime(DATETIME_FORMAT)
     with _conectar(db_path) as conn:
         for placa, propietario in PLACAS_DEMO:
             conn.execute(
@@ -72,6 +98,54 @@ def sembrar_placas_demo(db_path: Path = DB_PATH) -> None:
                 VALUES (?, ?, 1, ?)
                 """,
                 (normalizar_placa(placa), propietario, ahora),
+            )
+        conn.commit()
+
+
+def sembrar_movimientos_demo(db_path: Path = DB_PATH) -> None:
+    with _conectar(db_path) as conn:
+        existe_demo = conn.execute(
+            """
+            SELECT 1
+            FROM movimientos_estacionamiento
+            WHERE origen_entrada = 'demo'
+            LIMIT 1
+            """
+        ).fetchone()
+
+        if existe_demo:
+            return
+
+        ahora = datetime.now().replace(microsecond=0)
+        registros = [
+            ("P123ABC", ahora - timedelta(hours=8, minutes=10), 82),
+            ("P456DEF", ahora - timedelta(hours=6, minutes=35), 48),
+            ("P789GHI", ahora - timedelta(hours=5, minutes=20), 121),
+            ("P321JKL", ahora - timedelta(hours=3, minutes=40), 36),
+            ("P654MNO", ahora - timedelta(hours=2, minutes=15), 74),
+        ]
+
+        for placa, entrada, minutos in registros:
+            salida = entrada + timedelta(minutes=minutos)
+            conn.execute(
+                """
+                INSERT INTO movimientos_estacionamiento (
+                    placa, autorizado, vehiculo_detectado_entrada,
+                    vehiculo_detectado_salida, hora_entrada, hora_salida,
+                    duracion_segundos, estado, accion_entrada, accion_salida,
+                    origen_entrada, origen_salida, detalle_entrada,
+                    detalle_salida
+                )
+                VALUES (?, 1, 1, 1, ?, ?, ?, 'SALIO', 'ABRIR', 'ABRIR',
+                        'demo', 'demo', 'Registro demo de entrada',
+                        'Registro demo de salida')
+                """,
+                (
+                    placa,
+                    entrada.strftime(DATETIME_FORMAT),
+                    salida.strftime(DATETIME_FORMAT),
+                    int((salida - entrada).total_seconds()),
+                ),
             )
         conn.commit()
 
@@ -89,6 +163,18 @@ def listar_placas_autorizadas(db_path: Path = DB_PATH) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def _placa_esta_autorizada_conn(conn: sqlite3.Connection, placa: str) -> bool:
+    row = conn.execute(
+        """
+        SELECT 1
+        FROM placas_autorizadas
+        WHERE placa = ? AND activo = 1
+        """,
+        (placa,),
+    ).fetchone()
+    return row is not None
+
+
 def placa_esta_autorizada(placa: str, db_path: Path = DB_PATH) -> bool:
     init_db(db_path)
     placa = normalizar_placa(placa)
@@ -96,20 +182,11 @@ def placa_esta_autorizada(placa: str, db_path: Path = DB_PATH) -> bool:
         return False
 
     with _conectar(db_path) as conn:
-        row = conn.execute(
-            """
-            SELECT 1
-            FROM placas_autorizadas
-            WHERE placa = ? AND activo = 1
-            """,
-            (placa,),
-        ).fetchone()
-    return row is not None
+        return _placa_esta_autorizada_conn(conn, placa)
 
 
-def registrar_evento(
+def registrar_lectura(
     placa: str,
-    tipo_evento: str = "ENTRADA",
     vehiculo_detectado: bool = True,
     origen: str = "manual",
     confianza: float | None = None,
@@ -119,64 +196,214 @@ def registrar_evento(
 ) -> dict:
     init_db(db_path)
     placa = normalizar_placa(placa)
-    tipo_evento = tipo_evento.upper().strip() or "ENTRADA"
+    fecha_hora = datetime.now().replace(microsecond=0)
+    fecha_hora_txt = fecha_hora.strftime(DATETIME_FORMAT)
     vehiculo_ok = bool(vehiculo_detectado)
-    autorizada = bool(placa and vehiculo_ok and placa_esta_autorizada(placa, db_path))
-    accion = "ABRIR" if autorizada else "BLOQUEAR"
-    fecha_hora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     with _conectar(db_path) as conn:
+        autorizada = bool(
+            placa and vehiculo_ok and _placa_esta_autorizada_conn(conn, placa)
+        )
+
+        if not autorizada:
+            cursor = conn.execute(
+                """
+                INSERT INTO movimientos_estacionamiento (
+                    placa, autorizado, vehiculo_detectado_entrada,
+                    hora_entrada, estado, accion_entrada, origen_entrada,
+                    confianza_entrada, detalle_entrada, imagen_entrada_path
+                )
+                VALUES (?, 0, ?, ?, 'RECHAZADO', 'BLOQUEAR', ?, ?, ?, ?)
+                """,
+                (
+                    placa or "SIN_LECTURA",
+                    int(vehiculo_ok),
+                    fecha_hora_txt,
+                    origen,
+                    confianza,
+                    detalle,
+                    imagen_path,
+                ),
+            )
+            conn.commit()
+            return {
+                "id": cursor.lastrowid,
+                "placa": placa or "SIN_LECTURA",
+                "tipo_evento": "RECHAZADO",
+                "autorizado": False,
+                "vehiculo_detectado": vehiculo_ok,
+                "accion": "BLOQUEAR",
+                "fecha_hora": fecha_hora_txt,
+                "duracion_segundos": None,
+                "duracion_texto": "--",
+            }
+
+        abierta = conn.execute(
+            """
+            SELECT id, hora_entrada
+            FROM movimientos_estacionamiento
+            WHERE placa = ? AND autorizado = 1 AND estado = 'ESTACIONADO'
+            ORDER BY hora_entrada DESC, id DESC
+            LIMIT 1
+            """,
+            (placa,),
+        ).fetchone()
+
+        if abierta:
+            entrada = datetime.strptime(abierta["hora_entrada"], DATETIME_FORMAT)
+            duracion_segundos = int((fecha_hora - entrada).total_seconds())
+            conn.execute(
+                """
+                UPDATE movimientos_estacionamiento
+                SET vehiculo_detectado_salida = ?,
+                    hora_salida = ?,
+                    duracion_segundos = ?,
+                    estado = 'SALIO',
+                    accion_salida = 'ABRIR',
+                    origen_salida = ?,
+                    confianza_salida = ?,
+                    detalle_salida = ?,
+                    imagen_salida_path = ?
+                WHERE id = ?
+                """,
+                (
+                    int(vehiculo_ok),
+                    fecha_hora_txt,
+                    duracion_segundos,
+                    origen,
+                    confianza,
+                    detalle,
+                    imagen_path,
+                    abierta["id"],
+                ),
+            )
+            conn.commit()
+            return {
+                "id": abierta["id"],
+                "placa": placa,
+                "tipo_evento": "SALIDA",
+                "autorizado": True,
+                "vehiculo_detectado": vehiculo_ok,
+                "accion": "ABRIR",
+                "fecha_hora": fecha_hora_txt,
+                "duracion_segundos": duracion_segundos,
+                "duracion_texto": formatear_duracion(duracion_segundos),
+            }
+
         cursor = conn.execute(
             """
-            INSERT INTO eventos_acceso (
-                placa, tipo_evento, autorizado, vehiculo_detectado, accion,
-                origen, confianza, detalle, imagen_path, fecha_hora
+            INSERT INTO movimientos_estacionamiento (
+                placa, autorizado, vehiculo_detectado_entrada,
+                hora_entrada, estado, accion_entrada, origen_entrada,
+                confianza_entrada, detalle_entrada, imagen_entrada_path
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, 1, ?, ?, 'ESTACIONADO', 'ABRIR', ?, ?, ?, ?)
             """,
             (
-                placa or "SIN_LECTURA",
-                tipo_evento,
-                int(autorizada),
+                placa,
                 int(vehiculo_ok),
-                accion,
+                fecha_hora_txt,
                 origen,
                 confianza,
                 detalle,
                 imagen_path,
-                fecha_hora,
             ),
         )
         conn.commit()
-        evento_id = cursor.lastrowid
+        return {
+            "id": cursor.lastrowid,
+            "placa": placa,
+            "tipo_evento": "ENTRADA",
+            "autorizado": True,
+            "vehiculo_detectado": vehiculo_ok,
+            "accion": "ABRIR",
+            "fecha_hora": fecha_hora_txt,
+            "duracion_segundos": None,
+            "duracion_texto": "En parqueo",
+        }
 
-    return {
-        "id": evento_id,
-        "placa": placa or "SIN_LECTURA",
-        "tipo_evento": tipo_evento,
-        "autorizado": autorizada,
-        "vehiculo_detectado": vehiculo_ok,
-        "accion": accion,
-        "fecha_hora": fecha_hora,
-    }
+
+def registrar_evento(
+    placa: str,
+    tipo_evento: str = "LECTURA",
+    vehiculo_detectado: bool = True,
+    origen: str = "manual",
+    confianza: float | None = None,
+    detalle: str = "",
+    imagen_path: str | None = None,
+    db_path: Path = DB_PATH,
+) -> dict:
+    return registrar_lectura(
+        placa=placa,
+        vehiculo_detectado=vehiculo_detectado,
+        origen=origen,
+        confianza=confianza,
+        detalle=detalle or f"Lectura recibida como {tipo_evento}",
+        imagen_path=imagen_path,
+        db_path=db_path,
+    )
 
 
-def obtener_eventos(
+def _normalizar_inicio(valor: str | None) -> str | None:
+    if not valor:
+        return None
+    valor = valor.strip()
+    if len(valor) <= 10:
+        return f"{valor} 00:00:00"
+    return valor
+
+
+def _normalizar_fin(valor: str | None) -> str | None:
+    if not valor:
+        return None
+    valor = valor.strip()
+    if len(valor) <= 10:
+        return f"{valor} 23:59:59"
+    return valor
+
+
+def obtener_registros(
     fecha_inicio: str | None = None,
     fecha_fin: str | None = None,
     limite: int | None = None,
     db_path: Path = DB_PATH,
 ) -> list[dict]:
     init_db(db_path)
+    inicio = _normalizar_inicio(fecha_inicio)
+    fin = _normalizar_fin(fecha_fin)
     filtros = []
     params: list[object] = []
 
-    if fecha_inicio:
-        filtros.append("fecha_hora >= ?")
-        params.append(f"{fecha_inicio.strip()} 00:00:00")
-    if fecha_fin:
-        filtros.append("fecha_hora <= ?")
-        params.append(f"{fecha_fin.strip()} 23:59:59")
+    if inicio and fin:
+        filtros.append(
+            """
+            (
+                hora_entrada BETWEEN ? AND ?
+                OR (hora_salida IS NOT NULL AND hora_salida BETWEEN ? AND ?)
+            )
+            """
+        )
+        params.extend([inicio, fin, inicio, fin])
+    elif inicio:
+        filtros.append(
+            """
+            (
+                hora_entrada >= ?
+                OR (hora_salida IS NOT NULL AND hora_salida >= ?)
+            )
+            """
+        )
+        params.extend([inicio, inicio])
+    elif fin:
+        filtros.append(
+            """
+            (
+                hora_entrada <= ?
+                OR (hora_salida IS NOT NULL AND hora_salida <= ?)
+            )
+            """
+        )
+        params.extend([fin, fin])
 
     where = f"WHERE {' AND '.join(filtros)}" if filtros else ""
     limit_sql = "LIMIT ?" if limite else ""
@@ -186,37 +413,75 @@ def obtener_eventos(
     with _conectar(db_path) as conn:
         rows = conn.execute(
             f"""
-            SELECT id, placa, tipo_evento, autorizado, vehiculo_detectado,
-                   accion, origen, confianza, detalle, imagen_path, fecha_hora
-            FROM eventos_acceso
+            SELECT id, placa, autorizado, vehiculo_detectado_entrada,
+                   vehiculo_detectado_salida, hora_entrada, hora_salida,
+                   duracion_segundos, estado, accion_entrada, accion_salida,
+                   origen_entrada, origen_salida
+            FROM movimientos_estacionamiento
             {where}
-            ORDER BY fecha_hora DESC, id DESC
+            ORDER BY hora_entrada DESC, id DESC
             {limit_sql}
             """,
             params,
         ).fetchall()
 
-    eventos = [dict(row) for row in rows]
-    for evento in eventos:
-        evento["autorizado"] = bool(evento["autorizado"])
-        evento["vehiculo_detectado"] = bool(evento["vehiculo_detectado"])
-    return eventos
+    registros = [dict(row) for row in rows]
+    ahora = datetime.now().replace(microsecond=0)
+    for registro in registros:
+        registro["autorizado"] = bool(registro["autorizado"])
+        registro["vehiculo_detectado_entrada"] = bool(
+            registro["vehiculo_detectado_entrada"]
+        )
+        if registro["vehiculo_detectado_salida"] is not None:
+            registro["vehiculo_detectado_salida"] = bool(
+                registro["vehiculo_detectado_salida"]
+            )
+
+        duracion = registro["duracion_segundos"]
+        if duracion is None and registro["estado"] == "ESTACIONADO":
+            entrada = datetime.strptime(registro["hora_entrada"], DATETIME_FORMAT)
+            duracion = int((ahora - entrada).total_seconds())
+            registro["duracion_actual_segundos"] = duracion
+            registro["duracion_texto"] = f"{formatear_duracion(duracion)} (activo)"
+        else:
+            registro["duracion_actual_segundos"] = duracion
+            registro["duracion_texto"] = formatear_duracion(duracion)
+    return registros
+
+
+def obtener_eventos(
+    fecha_inicio: str | None = None,
+    fecha_fin: str | None = None,
+    limite: int | None = None,
+    db_path: Path = DB_PATH,
+) -> list[dict]:
+    return obtener_registros(fecha_inicio, fecha_fin, limite, db_path)
+
+
+def resumen_registros(registros: list[dict]) -> dict:
+    entradas = sum(
+        1 for r in registros if r["autorizado"] and r["estado"] in {"ESTACIONADO", "SALIO"}
+    )
+    salidas = sum(1 for r in registros if r["hora_salida"])
+    estacionados = sum(1 for r in registros if r["estado"] == "ESTACIONADO")
+    rechazados = sum(1 for r in registros if r["estado"] == "RECHAZADO")
+    tiempo_total = sum(
+        int(r["duracion_segundos"] or 0)
+        for r in registros
+        if r["duracion_segundos"] is not None
+    )
+    return {
+        "total": len(registros),
+        "entradas": entradas,
+        "salidas": salidas,
+        "estacionados": estacionados,
+        "rechazados": rechazados,
+        "tiempo_total": tiempo_total,
+    }
 
 
 def resumen_eventos(eventos: list[dict]) -> dict:
-    total = len(eventos)
-    autorizados = sum(1 for e in eventos if e["autorizado"])
-    vehiculo_detectado = sum(1 for e in eventos if e["vehiculo_detectado"])
-    entradas = sum(1 for e in eventos if e["tipo_evento"] == "ENTRADA")
-    salidas = sum(1 for e in eventos if e["tipo_evento"] == "SALIDA")
-    return {
-        "total": total,
-        "autorizados": autorizados,
-        "rechazados": total - autorizados,
-        "vehiculo_detectado": vehiculo_detectado,
-        "entradas": entradas,
-        "salidas": salidas,
-    }
+    return resumen_registros(eventos)
 
 
 def _pdf_escape(texto: object) -> str:
@@ -224,7 +489,7 @@ def _pdf_escape(texto: object) -> str:
     return valor.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
-def _partir_lineas(lineas: list[str], ancho: int = 96) -> list[str]:
+def _partir_lineas(lineas: list[str], ancho: int = 104) -> list[str]:
     resultado: list[str] = []
     for linea in lineas:
         if len(linea) <= ancho:
@@ -310,42 +575,43 @@ def _escribir_pdf_simple(path: Path, titulo: str, lineas: list[str]) -> None:
 def generar_reporte_pdf(
     fecha_inicio: str | None = None,
     fecha_fin: str | None = None,
-    salida: Path | str = "reporte_accesos.pdf",
+    salida: Path | str = "reporte_parqueo.pdf",
     db_path: Path = DB_PATH,
 ) -> Path:
-    eventos = obtener_eventos(fecha_inicio, fecha_fin, db_path=db_path)
-    resumen = resumen_eventos(eventos)
+    registros = obtener_registros(fecha_inicio, fecha_fin, db_path=db_path)
+    resumen = resumen_registros(registros)
     salida = Path(salida)
 
     lineas = [
-        f"Generado: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Generado: {datetime.now().strftime(DATETIME_FORMAT)}",
         f"Rango: {fecha_inicio or 'inicio'} a {fecha_fin or 'fin'}",
         "",
-        "Resumen",
-        f"Total eventos: {resumen['total']}",
-        f"Autorizados: {resumen['autorizados']}",
-        f"Rechazados: {resumen['rechazados']}",
-        f"Entradas: {resumen['entradas']}",
-        f"Salidas: {resumen['salidas']}",
-        f"Eventos con vehiculo detectado: {resumen['vehiculo_detectado']}",
+        "Resumen operativo",
+        f"Registros en el rango: {resumen['total']}",
+        f"Entradas autorizadas: {resumen['entradas']}",
+        f"Salidas registradas: {resumen['salidas']}",
+        f"Vehiculos aun dentro: {resumen['estacionados']}",
+        f"Lecturas rechazadas: {resumen['rechazados']}",
+        f"Tiempo total completado: {formatear_duracion(resumen['tiempo_total'])}",
         "",
-        "Detalle",
-        "ID | Fecha y hora | Tipo | Placa | Autorizado | Vehiculo | Accion | Origen",
-        "-" * 96,
+        "Detalle de carros",
+        "ID | Placa | Entrada | Salida | Tiempo en parqueo | Estado | Origen entrada/salida",
+        "-" * 104,
     ]
 
-    if not eventos:
-        lineas.append("No hay eventos para el rango seleccionado.")
+    if not registros:
+        lineas.append("No hay movimientos para el rango seleccionado.")
     else:
-        for evento in eventos:
+        for registro in registros:
+            origen = registro["origen_entrada"]
+            if registro["origen_salida"]:
+                origen = f"{origen}/{registro['origen_salida']}"
             lineas.append(
-                f"{evento['id']} | {evento['fecha_hora']} | "
-                f"{evento['tipo_evento']} | {evento['placa']} | "
-                f"{'SI' if evento['autorizado'] else 'NO'} | "
-                f"{'SI' if evento['vehiculo_detectado'] else 'NO'} | "
-                f"{evento['accion']} | {evento['origen']}"
+                f"{registro['id']} | {registro['placa']} | "
+                f"{registro['hora_entrada']} | {registro['hora_salida'] or '--'} | "
+                f"{registro['duracion_texto']} | {registro['estado']} | {origen}"
             )
 
-    _escribir_pdf_simple(salida, "Reporte de accesos - Talanquera inteligente", lineas)
+    _escribir_pdf_simple(salida, "Reporte de parqueo - Talanquera inteligente", lineas)
     return salida
 
