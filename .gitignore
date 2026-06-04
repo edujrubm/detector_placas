@@ -2,5 +2,8 @@ dataset_final/*
 runs/*
 src/*
 venv/*
+__pycache__/
 yolo_easyocr_resultados/*
 yolo_ocr_resultados/*
+*.sqlite3
+reporte_accesos*.pdf

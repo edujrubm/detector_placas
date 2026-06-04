@@ -3,6 +3,9 @@ import re
 import easyocr
 from ultralytics import YOLO
 from collections import Counter
+from datetime import datetime
+
+from access_control import registrar_evento
 
 MODELO = "runs/detect/placas_yolo11n/weights/best.pt"
 CAMARA = 0  # cámara integrada normalmente es 0
@@ -12,6 +15,10 @@ reader = easyocr.Reader(["en"], gpu=False)
 
 lecturas = []
 texto_actual = ""
+ultimo_registro_placa = ""
+ultimo_registro_tiempo = datetime.min
+ultimo_estado = "SIN EVENTO"
+COOLDOWN_SEGUNDOS = 12
 
 
 def limpiar_texto(texto):
@@ -80,6 +87,32 @@ def leer_easyocr(crop):
     return mejor_texto, mejor_score
 
 
+def validar_vehiculo_por_contexto(frame, caja):
+    x1, y1, x2, y2 = caja
+    h, w = frame.shape[:2]
+    placa_w = max(1, x2 - x1)
+    placa_h = max(1, y2 - y1)
+
+    rx1 = max(0, x1 - int(placa_w * 2.0))
+    ry1 = max(0, y1 - int(placa_h * 2.5))
+    rx2 = min(w, x2 + int(placa_w * 2.0))
+    ry2 = min(h, y2 + int(placa_h * 3.0))
+
+    roi = frame[ry1:ry2, rx1:rx2]
+
+    if roi.size == 0:
+        return False
+
+    gris = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    gris = cv2.GaussianBlur(gris, (5, 5), 0)
+    bordes = cv2.Canny(gris, 60, 160)
+
+    densidad_bordes = cv2.countNonZero(bordes) / float(bordes.size)
+    proporcion_area = (roi.shape[0] * roi.shape[1]) / float(h * w)
+
+    return densidad_bordes > 0.015 and proporcion_area > 0.04
+
+
 cam = cv2.VideoCapture(CAMARA)
 
 cam.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
@@ -99,6 +132,8 @@ while True:
         break
 
     contador += 1
+    vehiculo_actual = False
+    deteccion_actual = False
 
     resultados = model(frame, conf=0.35, verbose=False)
 
@@ -106,8 +141,13 @@ while True:
         for box in r.boxes:
             x1, y1, x2, y2 = map(int, box.xyxy[0])
             conf = float(box.conf[0])
+            deteccion_actual = True
 
             crop = frame[y1:y2, x1:x2]
+            vehiculo_actual = vehiculo_actual or validar_vehiculo_por_contexto(
+                frame,
+                (x1, y1, x2, y2)
+            )
 
             # OCR solo cada 10 frames para que no vaya tan lento
             if contador % 10 == 0:
@@ -137,10 +177,51 @@ while True:
     if lecturas:
         estable = Counter(lecturas).most_common(1)[0][0]
 
+    if estable and deteccion_actual:
+        ahora = datetime.now()
+        debe_registrar = (
+            estable != ultimo_registro_placa
+            or (ahora - ultimo_registro_tiempo).total_seconds() >= COOLDOWN_SEGUNDOS
+        )
+
+        if debe_registrar:
+            evento = registrar_evento(
+                placa=estable,
+                tipo_evento="ENTRADA",
+                vehiculo_detectado=vehiculo_actual,
+                origen="camara_yolo_easyocr",
+                detalle="Lectura estable con YOLO + EasyOCR",
+            )
+            ultimo_registro_placa = estable
+            ultimo_registro_tiempo = ahora
+            ultimo_estado = (
+                "AUTORIZADO" if evento["autorizado"] else "RECHAZADO"
+            )
+
     cv2.putText(
         frame,
         f"Estable: {estable}",
         (20, 40),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1,
+        (0, 255, 255),
+        2
+    )
+
+    cv2.putText(
+        frame,
+        f"Acceso: {ultimo_estado}",
+        (20, 80),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1,
+        (0, 255, 0) if ultimo_estado == "AUTORIZADO" else (0, 0, 255),
+        2
+    )
+
+    cv2.putText(
+        frame,
+        f"Vehiculo: {'SI' if vehiculo_actual else 'NO'}",
+        (20, 120),
         cv2.FONT_HERSHEY_SIMPLEX,
         1,
         (0, 255, 255),
