@@ -1,0 +1,5 @@
+dataset_final/*
+runs/*
+src/*
+venv/*
+yolo_easyocr_resultados/*
